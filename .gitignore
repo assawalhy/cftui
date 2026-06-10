@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+codeforces_problems.json
+.env
+*.log
