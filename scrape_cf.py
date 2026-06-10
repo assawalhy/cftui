@@ -4,8 +4,8 @@ import time
 import asyncio
 import requests
 from dataclasses import dataclass, asdict
-from typing import List, Optional
-from scrapling.fetchers import StealthyFetcher
+from typing import List, Optional, Dict
+from scrapling.fetchers import Fetcher, StealthyFetcher
 
 
 @dataclass
@@ -34,25 +34,39 @@ def fetch_problem_list_from_api() -> List[dict]:
     return data["result"]["problems"]
 
 
-async def fetch_problem_details(problem_info: dict) -> Optional[Problem]:
+async def fetch_ratings_from_problemset() -> Dict[str, int]:
+    """Fetch all problem ratings from the problemset page."""
+    print("Fetching ratings from problemset page...")
+    page = await StealthyFetcher.async_fetch("https://codeforces.com/problemset")
+    
+    ratings = {}
+    rows = page.css("table.problems tr")
+    for row in rows:
+        cells = row.css("td")
+        if len(cells) >= 4:
+            problem_id = cells[0].get_all_text().strip()
+            rating_text = cells[3].get_all_text().strip()
+            if problem_id and rating_text.isdigit():
+                ratings[problem_id] = int(rating_text)
+    
+    print(f"Found {len(ratings)} problem ratings")
+    return ratings
+
+
+async def fetch_problem_details(problem_info: dict, ratings: Dict[str, int]) -> Optional[Problem]:
     """Fetch detailed information for a single problem."""
     contest_id = problem_info["contestId"]
     index = problem_info["index"]
     name = problem_info["name"]
     tags = problem_info.get("tags", [])
     
+    problem_key = f"{contest_id}{index}"
     problem_link = f"https://codeforces.com/problemset/problem/{contest_id}/{index}"
     contest_link = f"https://codeforces.com/contest/{contest_id}"
     
-    page = await StealthyFetcher.async_fetch(problem_link)
+    rating = ratings.get(problem_key)
     
-    rating = None
-    rating_elem = page.find(".ProblemRating")
-    if rating_elem:
-        try:
-            rating = int(rating_elem.text.strip())
-        except ValueError:
-            pass
+    page = Fetcher.get(problem_link)
     
     page_tags = []
     tag_elems = page.css(".tag-box")
@@ -164,6 +178,8 @@ async def main(limit: Optional[int] = None):
     problems_info = fetch_problem_list_from_api()
     print(f"Found {len(problems_info)} problems")
     
+    ratings = await fetch_ratings_from_problemset()
+    
     if limit:
         problems_info = problems_info[:limit]
         print(f"Limited to first {limit} problems")
@@ -175,13 +191,13 @@ async def main(limit: Optional[int] = None):
         name = problem_info["name"]
         print(f"[{i}/{len(problems_info)}] Scraping {contest_id}{index} - {name}...")
         try:
-            problem = await fetch_problem_details(problem_info)
+            problem = await fetch_problem_details(problem_info, ratings)
             if problem:
                 problems.append(asdict(problem))
         except Exception as e:
             print(f"  Error: {e}")
         
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
     
     with open("codeforces_problems.json", "w", encoding="utf-8") as f:
         json.dump(problems, f, ensure_ascii=False, indent=2)
