@@ -1,0 +1,364 @@
+import asyncio
+import json
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from typing import List, Optional, Dict, Tuple
+from pathlib import Path
+
+import requests
+from textual import on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Header, Footer, Input, Tree, Static
+from textual.widgets.tree import TreeNode
+from scrapling.fetchers import Fetcher
+
+
+CACHE_DIR = Path(__file__).parent / ".cache"
+STATEMENTS_CACHE = CACHE_DIR / "statements"
+PROBLEMS_CACHE = CACHE_DIR / "problems.json"
+
+
+@dataclass
+class Problem:
+    contest_id: int
+    index: str
+    name: str
+    rating: Optional[int]
+    tags: List[str]
+    statement: str = ""
+    test_cases: list = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        return f"{self.contest_id}{self.index}"
+
+    @property
+    def link(self) -> str:
+        return f"https://codeforces.com/problemset/problem/{self.contest_id}/{self.index}"
+
+    @property
+    def contest_link(self) -> str:
+        return f"https://codeforces.com/contest/{self.contest_id}"
+
+
+def load_problems() -> List[Problem]:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    STATEMENTS_CACHE.mkdir(parents=True, exist_ok=True)
+    if PROBLEMS_CACHE.exists():
+        with open(PROBLEMS_CACHE) as f:
+            data = json.load(f)
+        problems = [Problem(**p) for p in data]
+        print(f"Loaded {len(problems)} from cache", file=sys.stderr)
+        return problems
+    resp = requests.get("https://codeforces.com/api/problemset.problems")
+    data = resp.json()
+    problems = []
+    for p in data["result"]["problems"]:
+        problems.append(Problem(
+            contest_id=p["contestId"], index=p["index"],
+            name=p["name"], rating=p.get("rating"),
+            tags=p.get("tags", []),
+        ))
+    with open(PROBLEMS_CACHE, "w") as f:
+        json.dump([p.__dict__ for p in problems], f)
+    print(f"Fetched {len(problems)} from API", file=sys.stderr)
+    return problems
+
+
+def fetch_statement(problem: Problem) -> None:
+    cache_file = STATEMENTS_CACHE / f"{problem.key}.json"
+    if cache_file.exists():
+        with open(cache_file) as f:
+            d = json.load(f)
+            problem.statement = d["statement"]
+            problem.test_cases = d["test_cases"]
+        return
+    try:
+        page = Fetcher.get(problem.link)
+        stmt = page.find(".problem-statement")
+        statement = ""
+        if stmt:
+            parts = []
+            def walk(e):
+                if e.tag == "div":
+                    cls = e.attrib.get("class", "")
+                    if "header" in cls or "sample-test" in cls:
+                        return
+                elif e.tag == "p":
+                    t = e.get_all_text().strip()
+                    if t: parts.append(t)
+                    return
+                elif e.tag == "ul":
+                    for li in e.css("li"):
+                        t = li.get_all_text().strip()
+                        if t: parts.append(f"- {t}")
+                    return
+                elif e.tag == "ol":
+                    for i, li in enumerate(e.css("li"), 1):
+                        t = li.get_all_text().strip()
+                        if t: parts.append(f"{i}. {t}")
+                    return
+                for c in e.children: walk(c)
+            walk(stmt)
+            statement = "\n\n".join(parts)
+        test_cases = []
+        for s in page.css(".sample-test"):
+            inp = s.find(".input pre")
+            out = s.find(".output pre")
+            if inp and out:
+                test_cases.append({"input": inp.get_all_text().strip(), "output": out.get_all_text().strip()})
+        problem.statement = statement
+        problem.test_cases = test_cases
+        with open(cache_file, "w") as f:
+            json.dump({"statement": statement, "test_cases": test_cases}, f)
+    except Exception as e:
+        print(f"Error {problem.key}: {e}", file=sys.stderr)
+
+
+def compute_scores(query: str, problem: Problem) -> Dict[str, float]:
+    q = query.lower().strip()
+    if not q:
+        return {"name": 0, "contest": 0, "tags": 0, "statement": 0, "max": 0}
+    q_tokens = set(re.findall(r'\w+', q))
+    s = {}
+    name_lower = problem.name.lower()
+    name_tokens = set(re.findall(r'\w+', name_lower))
+    overlap = len(q_tokens & name_tokens)
+    s["name"] = overlap / max(len(q_tokens), 1)
+    if q in name_lower:
+        s["name"] = max(s["name"], 0.6)
+    names = name_lower.split()
+    s["name"] = max(s["name"], max((SequenceMatcher(None, q, w).ratio() for w in names), default=0))
+    cid = str(problem.contest_id)
+    s["contest"] = 1.0 if q == cid or q == f"{cid}{problem.index.lower()}" or q == problem.key.lower() else 0.0
+    tag_text = " ".join(problem.tags).lower()
+    tag_tokens = set(re.findall(r'\w+', tag_text))
+    s["tags"] = len(q_tokens & tag_tokens) / max(len(q_tokens), 1)
+    if problem.statement:
+        st = problem.statement.lower()
+        st_words = set(re.findall(r'\w+', st))
+        s["statement"] = len(q_tokens & st_words) / max(len(q_tokens), 1)
+        if q in st:
+            s["statement"] = max(s["statement"], 0.5)
+    else:
+        s["statement"] = 0
+    s["max"] = max(s.values())
+    return s
+
+
+def search_problems(problems: List[Problem], query: str, max_results: int = 200) -> list:
+    if not query.strip():
+        return []
+    results = []
+    for p in problems:
+        scores = compute_scores(query, p)
+        if scores["max"] > 0:
+            results.append((p, scores))
+    results.sort(key=lambda x: (-x[1]["max"], -x[1]["name"], -x[1]["statement"]))
+    return results[:max_results]
+
+
+def rating_group(rating: Optional[int]) -> str:
+    if rating is None: return "Unrated"
+    if rating < 500: return "< 500"
+    if rating < 800: return "500-800"
+    if rating < 1000: return "800-1000"
+    if rating < 1200: return "1000-1200"
+    if rating < 1400: return "1200-1400"
+    if rating < 1600: return "1400-1600"
+    if rating < 1800: return "1600-1800"
+    if rating < 2000: return "1800-2000"
+    if rating < 2200: return "2000-2200"
+    if rating < 2400: return "2200-2400"
+    if rating < 2600: return "2400-2600"
+    if rating < 2800: return "2600-2800"
+    if rating < 3000: return "2800-3000"
+    return "3000+"
+
+
+RATING_ORDER = [
+    "Unrated", "< 500", "500-800", "800-1000", "1000-1200",
+    "1200-1400", "1400-1600", "1600-1800", "1800-2000",
+    "2000-2200", "2200-2400", "2400-2600", "2600-2800",
+    "2800-3000", "3000+",
+]
+
+
+class CfApp(App):
+    TITLE = "Codeforces Search"
+    CSS = """
+    Screen { layout: vertical; }
+    #search-box { dock: top; height: 3; padding: 0 1; }
+    #main-area { height: 1fr; }
+    #tree-panel { width: 2fr; border: solid $primary; height: 100%; }
+    #detail-panel { width: 3fr; border: solid $secondary; height: 100%; padding: 0 1; overflow-y: auto; }
+    #status { dock: bottom; height: 1; background: $surface; color: $text; padding: 0 1; }
+    """
+    BINDINGS = [
+        Binding("/", "focus_search", "Search"),
+        Binding("escape", "quit", "Quit"),
+        Binding("r", "refresh", "Refresh"),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.problems: List[Problem] = []
+        self.results: list = []
+        self._loading = True
+        self._results_cache: Dict[str, list] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Input(placeholder="Search by name, contest ID, tag...", id="search-box")
+        with Horizontal(id="main-area"):
+            yield Tree("Problems", id="tree-panel")
+            yield VerticalScroll(id="detail-panel")
+        yield Static(id="status")
+
+    def on_mount(self) -> None:
+        self.run_worker(self._load(), exclusive=True)
+
+    async def _load(self) -> None:
+        self.problems = load_problems()
+        self._loading = False
+        self.query_one("#status", Static).update(f"Loaded {len(self.problems)} problems. Type to search.")
+
+    @on(Input.Changed, "#search-box")
+    async def on_search(self, event: Input.Changed) -> None:
+        if self._loading:
+            return
+        query = event.value.strip()
+        if len(query) < 2:
+            self.query_one("#tree-panel", Tree).clear()
+            self.query_one("#detail-panel", VerticalScroll).remove_children()
+            self.query_one("#status", Static).update(f"{len(self.problems)} problems. Type at least 2 chars.")
+            return
+
+        self.query_one("#status", Static).update("Searching...")
+        await self._do_search(query)
+
+    async def _do_search(self, query: str) -> None:
+        self.results = search_problems(self.problems, query, max_results=150)
+
+        # Fetch statements for close matches to improve scoring
+        need_stmt = [(p, s) for p, s in self.results if not p.statement and s["max"] < 0.8 and s["name"] < 0.5]
+        if need_stmt and len(query) > 3:
+            max_fetch = min(len(need_stmt), 20)
+            for i, (p, _) in enumerate(need_stmt[:max_fetch]):
+                self.query_one("#status", Static).update(f"Fetching statements... ({i+1}/{max_fetch})")
+                await asyncio.get_event_loop().run_in_executor(None, fetch_statement, p)
+
+            # Re-score
+            self.results = search_problems([p for p, _ in self.results], query, max_results=150)
+
+        self._rebuild_tree()
+
+    def _rebuild_tree(self) -> None:
+        tree = self.query_one("#tree-panel", Tree)
+        tree.clear()
+        detail = self.query_one("#detail-panel", VerticalScroll)
+        detail.remove_children()
+
+        if not self.results:
+            self.query_one("#status", Static).update("No matches found.")
+            return
+
+        groups = defaultdict(list)
+        for p, s in self.results:
+            groups[rating_group(p.rating)].append((p, s))
+
+        root = tree.root
+        for key in RATING_ORDER:
+            if key not in groups:
+                continue
+            items = groups[key]
+            gn = root.add(f"{key} ({len(items)})", expand=False)
+            gn._group_key = key
+            gn._items = items
+            gn._loaded = False
+
+        self.query_one("#status", Static).update(
+            f"Found {len(self.results)} matches in {len([k for k in RATING_ORDER if k in groups])} rating groups."
+        )
+
+    @on(Tree.NodeSelected)
+    def on_tree_select(self, event: Tree.NodeSelected) -> None:
+        node = event.node
+        # Load children if group node
+        items = getattr(node, "_items", None)
+        if items is not None and not getattr(node, "_loaded", False):
+            for p, scores in items:
+                name_color = "green" if scores["name"] > 0 else "yellow" if scores["statement"] > 0 else "white"
+                label = f"{p.contest_id}{p.index} - {p.name}"
+                leaf = node.add_leaf(f"[{name_color}]{label}[/{name_color}]")
+                leaf._problem = p
+                leaf._scores = scores
+            node._loaded = True
+            node.expand()
+            return
+
+        # Show detail if leaf selected
+        p = getattr(node, "_problem", None)
+        scores = getattr(node, "_scores", None)
+        if p and scores:
+            self._show_detail(p, scores)
+
+    def _show_detail(self, p: Problem, scores: Dict[str, float]) -> None:
+        detail = self.query_one("#detail-panel", VerticalScroll)
+        detail.remove_children()
+
+        lines = [
+            f"[bold]{p.name}[/bold]",
+            f"[dim]{p.key} | {p.contest_link}[/dim]",
+            "",
+            f"Rating: [yellow]{p.rating or 'N/A'}[/yellow]",
+            f"Tags: [cyan]{', '.join(p.tags)}[/cyan]",
+            "",
+            f"[link={p.link}]Problem Link[/link]",
+            f"[link={p.contest_link}]Contest Link[/link]",
+        ]
+
+        score_labels = []
+        if scores.get("name", 0) > 0:
+            score_labels.append(f"[green]name: {scores['name']:.2f}[/green]")
+        if scores.get("contest", 0) > 0:
+            score_labels.append(f"[blue]contest: {scores['contest']:.2f}[/blue]")
+        if scores.get("tags", 0) > 0:
+            score_labels.append(f"[magenta]tags: {scores['tags']:.2f}[/magenta]")
+        if scores.get("statement", 0) > 0:
+            score_labels.append(f"[yellow]statement: {scores['statement']:.2f}[/yellow]")
+        lines.append("")
+        lines.append("[bold]Match:[/bold] " + " | ".join(score_labels))
+
+        if p.test_cases:
+            lines.append("\n[bold]Sample Tests:[/bold]")
+            for i, tc in enumerate(p.test_cases[:3], 1):
+                inp = tc["input"][:300]
+                out = tc["output"][:300]
+                lines.append(f"\nTest {i}:")
+                lines.append(f"Input:\n{inp}")
+                lines.append(f"Output:\n{out}")
+
+        detail.mount(Static("\n".join(lines)))
+
+    def action_focus_search(self) -> None:
+        self.query_one("#search-box", Input).focus()
+
+    def action_refresh(self) -> None:
+        cache = CACHE_DIR / "problems.json"
+        if cache.exists(): cache.unlink()
+        self._loading = True
+        self.results = []
+        self.query_one("#tree-panel", Tree).clear()
+        self.query_one("#detail-panel", VerticalScroll).remove_children()
+        self.run_worker(self._load(), exclusive=True)
+
+
+if __name__ == "__main__":
+    app = CfApp()
+    app.run()
