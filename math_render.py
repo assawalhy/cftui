@@ -1,7 +1,22 @@
+import re
 from pathlib import Path
 
 
 _CHARS = '$@B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\\|()1{}[]?-_+~<>i!lI;:,"^\'`.'
+
+
+def _normalize_for_mathtext(s: str) -> str:
+    """Normalize LaTeX commands to mathtext-compatible equivalents."""
+    s = re.sub(r'\\le(?!q)', lambda m: r'\leq', s)
+    s = re.sub(r'\\ge(?!q)', lambda m: r'\geq', s)
+    s = re.sub(r'\\neq(?!u)', lambda m: r'\ne', s)
+    s = re.sub(r'\\operatorname\{([^}]+)\}', lambda m: r'\mathrm{' + m.group(1) + '}', s)
+    s = re.sub(r'\\text\{([^}]+)\}', lambda m: r'\mathrm{' + m.group(1) + '}', s)
+    s = re.sub(r'\\pmod\{([^}]+)\}', lambda m: r'\ (\mathrm{mod}\ ' + m.group(1) + ')', s)
+    s = re.sub(r'\\bmod', lambda m: r'\mod', s)
+    s = re.sub(r'\\limits', lambda m: '', s)
+    s = re.sub(r'\\implies', lambda m: r'\Rightarrow', s)
+    return s
 
 
 def render_latex_image(latex_str: str, out_path: str) -> bool:
@@ -15,13 +30,14 @@ def render_latex_image(latex_str: str, out_path: str) -> bool:
     try:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        fig, ax = plt.subplots(figsize=(8, 2))
+        normalized = _normalize_for_mathtext(latex_str)
+        fig, ax = plt.subplots(figsize=(10, 1.8))
         ax.axis('off')
-        ax.text(0.5, 0.5, f'${latex_str}$',
-                fontsize=28, ha='center', va='center',
-                usetex=False, fontfamily='serif')
-        plt.savefig(out_path, dpi=200, bbox_inches='tight',
-                    transparent=True, pad_inches=0.1)
+        ax.text(0.5, 0.5, f'${normalized}$',
+                fontsize=64, ha='center', va='center', color='white',
+                usetex=False, fontfamily='serif', fontweight='bold')
+        plt.savefig(out_path, dpi=300, bbox_inches='tight',
+                    transparent=True, pad_inches=0.02)
         plt.close(fig)
         return True
     except Exception:
@@ -36,12 +52,24 @@ def img_to_ascii(img_path: str, max_width: int = 60, truecolor: bool = False) ->
         return ''
     try:
         img = PILImage.open(img_path).convert('RGBA')
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
         w, h = img.size
         ratio = h / w
         new_w = max_width
-        new_h = max(1, int(new_w * ratio * 0.45))
-        new_h = min(new_h, 20)
-        img = img.resize((new_w, new_h), PILImage.LANCZOS)
+        new_h = max(1, int(new_w * ratio * 0.5))
+        new_h = min(new_h, 24)
+        # Threshold then resize with nearest neighbor to preserve shape
+        px = img.load()
+        for y in range(h):
+            for x in range(w):
+                r, g, b, a = px[x, y]
+                if a >= 30:
+                    px[x, y] = (255, 255, 255, 255)
+                else:
+                    px[x, y] = (0, 0, 0, 0)
+        img = img.resize((new_w, new_h), PILImage.NEAREST)
 
         lines = []
         for y in range(new_h):
@@ -51,9 +79,7 @@ def img_to_ascii(img_path: str, max_width: int = 60, truecolor: bool = False) ->
                 if a < 128:
                     line += ' '
                     continue
-                brightness = (0.299 * r + 0.587 * g + 0.114 * b) / 255
-                ci = min(int(brightness * len(_CHARS)), len(_CHARS) - 1)
-                char = _CHARS[ci]
+                char = '#'
                 if truecolor:
                     line += f'\033[38;2;{r};{g};{b}m{char}\033[0m'
                 else:
