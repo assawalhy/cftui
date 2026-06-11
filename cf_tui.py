@@ -1,7 +1,9 @@
 import asyncio
 import json
+import os
 import re
 import sys
+import webbrowser
 from collections import defaultdict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -12,15 +14,20 @@ import requests
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Header, Footer, Input, Tree, Static
+from textual.containers import Horizontal, Vertical, Center
+from textual.screen import ModalScreen
+from textual.widgets import Header, Footer, Input, Tree, Static, Image
 from textual.widgets.tree import TreeNode
 from scrapling.fetchers import Fetcher
+
+from latex_utils import process_math_text
+from math_render import render_latex_image, img_to_ascii, detect_terminal_caps
 
 
 CACHE_DIR = Path(__file__).parent / ".cache"
 STATEMENTS_CACHE = CACHE_DIR / "statements"
 PROBLEMS_CACHE = CACHE_DIR / "problems.json"
+MATH_IMAGES_DIR = CACHE_DIR / "math_images"
 
 
 @dataclass
@@ -31,9 +38,14 @@ class Problem:
     rating: Optional[int]
     tags: List[str]
     statement: str = ""
+    statement_latex: str = ""
     input_specification: str = ""
+    input_spec_latex: str = ""
     output_specification: str = ""
+    output_spec_latex: str = ""
     notes: str = ""
+    notes_latex: str = ""
+    math_exprs: list = field(default_factory=list)
     test_cases: list = field(default_factory=list)
 
     @property
@@ -124,17 +136,33 @@ def fetch_statement(problem: Problem) -> None:
         with open(cache_file) as f:
             d = json.load(f)
             problem.statement = d.get("statement", "")
+            problem.statement_latex = d.get("statement_latex", "")
             problem.test_cases = d.get("test_cases", [])
             problem.input_specification = d.get("input_specification", "")
+            problem.input_spec_latex = d.get("input_spec_latex", "")
             problem.output_specification = d.get("output_specification", "")
+            problem.output_spec_latex = d.get("output_spec_latex", "")
             problem.notes = d.get("notes", "")
+            problem.notes_latex = d.get("notes_latex", "")
+            problem.math_exprs = d.get("math_exprs", [])
+            # Backfill plain text for old cache
+            if not problem.statement and not problem.statement_latex:
+                problem.statement = d.get("statement", "")
+            if problem.statement_latex and not problem.math_exprs:
+                problem.statement, problem.math_exprs = process_math_text(problem.statement_latex)
+            if problem.input_spec_latex and not problem.input_specification:
+                problem.input_specification, _ = process_math_text(problem.input_spec_latex)
+            if problem.output_spec_latex and not problem.output_specification:
+                problem.output_specification, _ = process_math_text(problem.output_spec_latex)
+            if problem.notes_latex and not problem.notes:
+                problem.notes, _ = process_math_text(problem.notes_latex)
         return
     try:
         page = Fetcher.get(problem.link)
         stmt = page.find(".problem-statement")
-        statement = ""
+        raw_statement = ""
         if stmt:
-            statement = _element_to_markdown(stmt,
+            raw_statement = _element_to_markdown(stmt,
                 skip_classes=["header", "sample-test", "input-specification", "output-specification", "note"])
         test_cases = []
         for s in page.css(".sample-test"):
@@ -142,24 +170,89 @@ def fetch_statement(problem: Problem) -> None:
             out = s.find(".output pre")
             if inp and out:
                 test_cases.append({"input": inp.get_all_text().strip(), "output": out.get_all_text().strip()})
-        input_spec = _extract_section(page, ".input-specification")
-        output_spec = _extract_section(page, ".output-specification")
-        notes = _extract_section(page, ".note")
+        raw_input_spec = _extract_section(page, ".input-specification")
+        raw_output_spec = _extract_section(page, ".output-specification")
+        raw_notes = _extract_section(page, ".note")
+
+        statement, math_exprs = process_math_text(raw_statement)
+        input_spec, _ = process_math_text(raw_input_spec)
+        output_spec, _ = process_math_text(raw_output_spec)
+        notes, _ = process_math_text(raw_notes)
+
         problem.statement = statement
+        problem.statement_latex = raw_statement
         problem.test_cases = test_cases
         problem.input_specification = input_spec
+        problem.input_spec_latex = raw_input_spec
         problem.output_specification = output_spec
+        problem.output_spec_latex = raw_output_spec
         problem.notes = notes
+        problem.notes_latex = raw_notes
+        problem.math_exprs = math_exprs
         with open(cache_file, "w") as f:
             json.dump({
                 "statement": statement,
+                "statement_latex": raw_statement,
                 "test_cases": test_cases,
                 "input_specification": input_spec,
+                "input_spec_latex": raw_input_spec,
                 "output_specification": output_spec,
+                "output_spec_latex": raw_output_spec,
                 "notes": notes,
+                "notes_latex": raw_notes,
+                "math_exprs": math_exprs,
             }, f)
     except Exception as e:
         print(f"Error {problem.key}: {e}", file=sys.stderr)
+
+
+def _build_statement_markup(latex_text: str, math_exprs: list, max_len: int = 0) -> str:
+    """Build Rich markup from raw text with clickable math expressions."""
+    if not latex_text:
+        return ""
+    if not math_exprs:
+        safe = latex_text.replace('[', '\\[').replace(']', '\\]')
+        return safe[:max_len] if max_len else safe
+
+    pattern = re.compile(r'(\${3}[^$]+\${3}|\${2}[^$]+\${2})')
+    parts = pattern.split(latex_text)
+
+    result = []
+    expr_idx = 0
+    char_count = 0
+    truncated = False
+
+    for part in parts:
+        if not part:
+            continue
+        if re.match(r'^\${3}[^$]+\${3}$|^\${2}[^$]+\${2}$', part):
+            if expr_idx < len(math_exprs):
+                _, plain_math = math_exprs[expr_idx]
+                safe = plain_math.replace('[', '\\[').replace(']', '\\]')
+                label = f"[@click=show_math({expr_idx})][cyan]{safe}[/cyan][/]"
+                expr_idx += 1
+                if max_len and char_count + len(label) > max_len:
+                    truncated = True
+                    break
+                result.append(label)
+                char_count += len(label)
+        else:
+            safe = part.replace('[', '\\[').replace(']', '\\]')
+            if max_len:
+                remaining = max_len - char_count
+                if remaining <= 0:
+                    truncated = True
+                    break
+                if len(safe) > remaining:
+                    truncated = True
+                    safe = safe[:remaining] + '...'
+            result.append(safe)
+            char_count += len(safe)
+
+    if truncated:
+        result.append(' [...]')
+
+    return ''.join(result)
 
 
 def compute_scores(query: str, problem: Problem) -> Dict[str, float]:
@@ -228,6 +321,52 @@ RATING_ORDER = [
 ]
 
 
+class MathPopup(ModalScreen):
+    """Modal popup showing rendered math expression."""
+    CSS = """
+    MathPopup {
+        align: center middle;
+    }
+    #math-box {
+        width: auto;
+        height: auto;
+        max-width: 90%;
+        max-height: 80%;
+        background: $surface;
+        border: thick $primary;
+        padding: 1 2;
+    }
+    #math-title {
+        text-align: center;
+        margin-bottom: 1;
+    }
+    #math-close {
+        text-align: center;
+        margin-top: 1;
+        color: $text-disabled;
+    }
+    """
+
+    def __init__(self, plain_text: str, img_path: str = "", ascii_art: str = ""):
+        super().__init__()
+        self._plain_text = plain_text
+        self._img_path = img_path
+        self._ascii_art = ascii_art
+
+    def compose(self) -> ComposeResult:
+        with Center():
+            with Vertical(id="math-box"):
+                yield Static(f"[bold]{self._plain_text}[/bold]", id="math-title")
+                if self._img_path:
+                    yield Image(self._img_path)
+                elif self._ascii_art:
+                    yield Static(self._ascii_art)
+                yield Static("Press Escape or click outside to close", id="math-close")
+
+    def key_escape(self) -> None:
+        self.dismiss()
+
+
 class CfApp(App):
     TITLE = "Codeforces Search"
     CSS = """
@@ -242,6 +381,7 @@ class CfApp(App):
         Binding("/", "focus_search", "Search"),
         Binding("escape", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
+        Binding("ctrl+o", "open_in_browser", "Open"),
     ]
 
     def __init__(self):
@@ -250,6 +390,9 @@ class CfApp(App):
         self.results: list = []
         self._loading = True
         self._results_cache: Dict[str, list] = {}
+        self._selected_problem: Optional[Problem] = None
+        self._images_supported = False
+        self._truecolor = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -260,6 +403,9 @@ class CfApp(App):
         yield Static(id="status")
 
     def on_mount(self) -> None:
+        caps = detect_terminal_caps()
+        self._images_supported = caps['images']
+        self._truecolor = caps['truecolor']
         self.run_worker(self._load(), exclusive=True)
 
     async def _load(self) -> None:
@@ -348,6 +494,7 @@ class CfApp(App):
             self._show_detail(p, scores)
 
     def _show_detail(self, p: Problem, scores: Dict[str, float]) -> None:
+        self._selected_problem = p
         detail = self.query_one("#detail-panel", VerticalScroll)
         detail.remove_children()
 
@@ -374,14 +521,24 @@ class CfApp(App):
         lines.append("")
         lines.append("[bold]Match:[/bold] " + " | ".join(score_labels))
 
-        if p.statement:
-            lines.append(f"\n[bold]Statement:[/bold]\n{p.statement[:600]}")
-        if p.input_specification:
-            lines.append(f"\n[bold]Input:[/bold]\n{p.input_specification[:400]}")
-        if p.output_specification:
-            lines.append(f"\n[bold]Output:[/bold]\n{p.output_specification[:400]}")
-        if p.notes:
-            lines.append(f"\n[bold]Notes:[/bold]\n{p.notes[:400]}")
+        if p.statement_latex:
+            markup = _build_statement_markup(p.statement_latex, p.math_exprs)
+            lines.append(f"\n[bold]Statement:[/bold]\n{markup}")
+        elif p.statement:
+            safe = p.statement.replace('[', '\\[').replace(']', '\\]')
+            lines.append(f"\n[bold]Statement:[/bold]\n{safe}")
+
+        for label, latex, plain in [
+            ("Input", p.input_spec_latex, p.input_specification),
+            ("Output", p.output_spec_latex, p.output_specification),
+            ("Notes", p.notes_latex, p.notes),
+        ]:
+            if latex:
+                markup = _build_statement_markup(latex, [])
+                lines.append(f"\n[bold]{label}:[/bold]\n{markup}")
+            elif plain:
+                safe = plain.replace('[', '\\[').replace(']', '\\]')
+                lines.append(f"\n[bold]{label}:[/bold]\n{safe}")
 
         if p.test_cases:
             lines.append("\n[bold]Sample Tests:[/bold]")
@@ -396,6 +553,38 @@ class CfApp(App):
 
     def action_focus_search(self) -> None:
         self.query_one("#search-box", Input).focus()
+
+    def action_open_in_browser(self) -> None:
+        if self._selected_problem:
+            webbrowser.open(self._selected_problem.link)
+
+    def action_show_math(self, index: str) -> None:
+        idx = int(index)
+        p = self._selected_problem
+        if not p or idx >= len(p.math_exprs):
+            return
+
+        latex_raw, plain_text = p.math_exprs[idx]
+        img_dir = MATH_IMAGES_DIR / p.key
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img_path = img_dir / f"{idx}.png"
+
+        if not img_path.exists():
+            ok = render_latex_image(latex_raw, str(img_path))
+            if not ok:
+                self.notify("Could not render equation")
+                return
+
+        if self._images_supported:
+            self.push_screen(MathPopup(plain_text, img_path=str(img_path)))
+        else:
+            ascii_path = img_dir / f"{idx}_ascii.txt"
+            if not ascii_path.exists():
+                ascii_art = img_to_ascii(str(img_path), 60, self._truecolor)
+                if ascii_art:
+                    ascii_path.write_text(ascii_art)
+            if ascii_path.exists():
+                self.push_screen(MathPopup(plain_text, ascii_art=ascii_path.read_text()))
 
     def action_refresh(self) -> None:
         cache = CACHE_DIR / "problems.json"

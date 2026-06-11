@@ -3,9 +3,10 @@ import re
 import time
 import asyncio
 import requests
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import List, Optional, Dict
 from scrapling.fetchers import Fetcher, StealthyFetcher
+from latex_utils import process_math_text
 
 
 @dataclass
@@ -23,9 +24,14 @@ class Problem:
     tags: List[str]
     test_cases: List[TestCase]
     statement_markdown: str
+    statement_latex: str = ""
     input_specification: str = ""
+    input_spec_latex: str = ""
     output_specification: str = ""
+    output_spec_latex: str = ""
     notes: str = ""
+    notes_latex: str = ""
+    math_exprs: list = field(default_factory=list)
 
 
 def fetch_problem_list_from_api() -> List[dict]:
@@ -92,10 +98,15 @@ async def fetch_problem_details(problem_info: dict, ratings: Dict[str, int]) -> 
                 output=output_elem.get_all_text().strip()
             ))
     
-    statement_markdown = convert_statement_to_markdown(page)
-    input_spec = extract_section(page, ".input-specification")
-    output_spec = extract_section(page, ".output-specification")
-    notes = extract_section(page, ".note")
+    raw_statement = convert_statement_to_markdown(page)
+    raw_input_spec = extract_section(page, ".input-specification")
+    raw_output_spec = extract_section(page, ".output-specification")
+    raw_notes = extract_section(page, ".note")
+
+    statement_markdown, math_exprs = process_math_text(raw_statement)
+    input_spec, _ = process_math_text(raw_input_spec)
+    output_spec, _ = process_math_text(raw_output_spec)
+    notes, _ = process_math_text(raw_notes)
     
     return Problem(
         name=name,
@@ -105,9 +116,14 @@ async def fetch_problem_details(problem_info: dict, ratings: Dict[str, int]) -> 
         tags=page_tags,
         test_cases=test_cases,
         statement_markdown=statement_markdown,
+        statement_latex=raw_statement,
         input_specification=input_spec,
+        input_spec_latex=raw_input_spec,
         output_specification=output_spec,
+        output_spec_latex=raw_output_spec,
         notes=notes,
+        notes_latex=raw_notes,
+        math_exprs=math_exprs,
     )
 
 
