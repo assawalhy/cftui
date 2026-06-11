@@ -31,6 +31,9 @@ class Problem:
     rating: Optional[int]
     tags: List[str]
     statement: str = ""
+    input_specification: str = ""
+    output_specification: str = ""
+    notes: str = ""
     test_cases: list = field(default_factory=list)
 
     @property
@@ -44,6 +47,10 @@ class Problem:
     @property
     def contest_link(self) -> str:
         return f"https://codeforces.com/contest/{self.contest_id}"
+
+    @property
+    def searchable_text(self) -> str:
+        return " ".join([self.statement, self.input_specification, self.output_specification, self.notes])
 
 
 def load_problems() -> List[Problem]:
@@ -70,52 +77,87 @@ def load_problems() -> List[Problem]:
     return problems
 
 
+def _element_to_markdown(elem, skip_classes=None) -> str:
+    if skip_classes is None:
+        skip_classes = []
+    parts = []
+
+    def walk(e):
+        if e.tag == "div":
+            cls = e.attrib.get("class", "")
+            if any(c in cls for c in skip_classes):
+                return
+        elif e.tag == "p":
+            t = e.get_all_text().strip()
+            if t: parts.append(t)
+            return
+        elif e.tag == "ul":
+            for li in e.css("li"):
+                t = li.get_all_text().strip()
+                if t: parts.append(f"- {t}")
+            return
+        elif e.tag == "ol":
+            for i, li in enumerate(e.css("li"), 1):
+                t = li.get_all_text().strip()
+                if t: parts.append(f"{i}. {t}")
+            return
+        elif e.tag == "pre":
+            t = e.get_all_text().strip()
+            if t: parts.append(f"```\n{t}\n```")
+            return
+        for c in e.children: walk(c)
+
+    walk(elem)
+    return "\n\n".join(parts)
+
+
+def _extract_section(page, selector: str) -> str:
+    section = page.find(selector)
+    if not section:
+        return ""
+    return _element_to_markdown(section, skip_classes=["section-title"])
+
+
 def fetch_statement(problem: Problem) -> None:
     cache_file = STATEMENTS_CACHE / f"{problem.key}.json"
     if cache_file.exists():
         with open(cache_file) as f:
             d = json.load(f)
-            problem.statement = d["statement"]
-            problem.test_cases = d["test_cases"]
+            problem.statement = d.get("statement", "")
+            problem.test_cases = d.get("test_cases", [])
+            problem.input_specification = d.get("input_specification", "")
+            problem.output_specification = d.get("output_specification", "")
+            problem.notes = d.get("notes", "")
         return
     try:
         page = Fetcher.get(problem.link)
         stmt = page.find(".problem-statement")
         statement = ""
         if stmt:
-            parts = []
-            def walk(e):
-                if e.tag == "div":
-                    cls = e.attrib.get("class", "")
-                    if "header" in cls or "sample-test" in cls:
-                        return
-                elif e.tag == "p":
-                    t = e.get_all_text().strip()
-                    if t: parts.append(t)
-                    return
-                elif e.tag == "ul":
-                    for li in e.css("li"):
-                        t = li.get_all_text().strip()
-                        if t: parts.append(f"- {t}")
-                    return
-                elif e.tag == "ol":
-                    for i, li in enumerate(e.css("li"), 1):
-                        t = li.get_all_text().strip()
-                        if t: parts.append(f"{i}. {t}")
-                    return
-                for c in e.children: walk(c)
-            walk(stmt)
-            statement = "\n\n".join(parts)
+            statement = _element_to_markdown(stmt,
+                skip_classes=["header", "sample-test", "input-specification", "output-specification", "note"])
         test_cases = []
         for s in page.css(".sample-test"):
             inp = s.find(".input pre")
             out = s.find(".output pre")
             if inp and out:
                 test_cases.append({"input": inp.get_all_text().strip(), "output": out.get_all_text().strip()})
+        input_spec = _extract_section(page, ".input-specification")
+        output_spec = _extract_section(page, ".output-specification")
+        notes = _extract_section(page, ".note")
         problem.statement = statement
         problem.test_cases = test_cases
+        problem.input_specification = input_spec
+        problem.output_specification = output_spec
+        problem.notes = notes
         with open(cache_file, "w") as f:
-            json.dump({"statement": statement, "test_cases": test_cases}, f)
+            json.dump({
+                "statement": statement,
+                "test_cases": test_cases,
+                "input_specification": input_spec,
+                "output_specification": output_spec,
+                "notes": notes,
+            }, f)
     except Exception as e:
         print(f"Error {problem.key}: {e}", file=sys.stderr)
 
@@ -139,14 +181,11 @@ def compute_scores(query: str, problem: Problem) -> Dict[str, float]:
     tag_text = " ".join(problem.tags).lower()
     tag_tokens = set(re.findall(r'\w+', tag_text))
     s["tags"] = len(q_tokens & tag_tokens) / max(len(q_tokens), 1)
-    if problem.statement:
-        st = problem.statement.lower()
-        st_words = set(re.findall(r'\w+', st))
-        s["statement"] = len(q_tokens & st_words) / max(len(q_tokens), 1)
-        if q in st:
-            s["statement"] = max(s["statement"], 0.5)
-    else:
-        s["statement"] = 0
+    st = problem.searchable_text.lower()
+    st_words = set(re.findall(r'\w+', st))
+    s["statement"] = len(q_tokens & st_words) / max(len(q_tokens), 1)
+    if q in st:
+        s["statement"] = max(s["statement"], 0.5)
     s["max"] = max(s.values())
     return s
 
@@ -319,8 +358,8 @@ class CfApp(App):
             f"Rating: [yellow]{p.rating or 'N/A'}[/yellow]",
             f"Tags: [cyan]{', '.join(p.tags)}[/cyan]",
             "",
-            f"[link={p.link}]Problem Link[/link]",
-            f"[link={p.contest_link}]Contest Link[/link]",
+            f"Problem: {p.link}",
+            f"Contest: {p.contest_link}",
         ]
 
         score_labels = []
@@ -334,6 +373,15 @@ class CfApp(App):
             score_labels.append(f"[yellow]statement: {scores['statement']:.2f}[/yellow]")
         lines.append("")
         lines.append("[bold]Match:[/bold] " + " | ".join(score_labels))
+
+        if p.statement:
+            lines.append(f"\n[bold]Statement:[/bold]\n{p.statement[:600]}")
+        if p.input_specification:
+            lines.append(f"\n[bold]Input:[/bold]\n{p.input_specification[:400]}")
+        if p.output_specification:
+            lines.append(f"\n[bold]Output:[/bold]\n{p.output_specification[:400]}")
+        if p.notes:
+            lines.append(f"\n[bold]Notes:[/bold]\n{p.notes[:400]}")
 
         if p.test_cases:
             lines.append("\n[bold]Sample Tests:[/bold]")

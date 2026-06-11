@@ -23,6 +23,9 @@ class Problem:
     tags: List[str]
     test_cases: List[TestCase]
     statement_markdown: str
+    input_specification: str = ""
+    output_specification: str = ""
+    notes: str = ""
 
 
 def fetch_problem_list_from_api() -> List[dict]:
@@ -90,6 +93,9 @@ async def fetch_problem_details(problem_info: dict, ratings: Dict[str, int]) -> 
             ))
     
     statement_markdown = convert_statement_to_markdown(page)
+    input_spec = extract_section(page, ".input-specification")
+    output_spec = extract_section(page, ".output-specification")
+    notes = extract_section(page, ".note")
     
     return Problem(
         name=name,
@@ -98,61 +104,78 @@ async def fetch_problem_details(problem_info: dict, ratings: Dict[str, int]) -> 
         rating=rating,
         tags=page_tags,
         test_cases=test_cases,
-        statement_markdown=statement_markdown
+        statement_markdown=statement_markdown,
+        input_specification=input_spec,
+        output_specification=output_spec,
+        notes=notes,
     )
 
 
-def convert_statement_to_markdown(page) -> str:
-    """Convert problem statement HTML to markdown."""
-    statement = page.find(".problem-statement")
-    if not statement:
-        return ""
-    
+def element_to_markdown(elem, skip_classes=None) -> str:
+    """Convert an HTML element subtree to markdown, skipping divs with any of skip_classes."""
+    if skip_classes is None:
+        skip_classes = []
     parts = []
-    
-    def process_element(elem):
-        if elem.tag == "div":
-            class_attr = elem.attrib.get("class", "")
-            if "header" in class_attr or "tag-box" in class_attr or "sample-test" in class_attr:
+
+    def process(e):
+        if e.tag == "div":
+            cls = e.attrib.get("class", "")
+            if any(c in cls for c in skip_classes):
                 return
-        elif elem.tag == "p":
-            text = elem.get_all_text().strip()
+        elif e.tag == "p":
+            text = e.get_all_text().strip()
             if text:
                 parts.append(text)
             return
-        elif elem.tag == "pre":
-            text = elem.get_all_text().strip()
+        elif e.tag == "pre":
+            text = e.get_all_text().strip()
             if text:
                 parts.append(f"```\n{text}\n```")
             return
-        elif elem.tag == "ul":
-            for li in elem.css("li"):
+        elif e.tag == "ul":
+            for li in e.css("li"):
                 text = li.get_all_text().strip()
                 if text:
                     parts.append(f"- {text}")
             return
-        elif elem.tag == "ol":
-            for i, li in enumerate(elem.css("li"), 1):
+        elif e.tag == "ol":
+            for i, li in enumerate(e.css("li"), 1):
                 text = li.get_all_text().strip()
                 if text:
                     parts.append(f"{i}. {text}")
             return
-        elif elem.tag in ["h2", "h3"]:
-            text = elem.get_all_text().strip()
+        elif e.tag in ("h2", "h3"):
+            text = e.get_all_text().strip()
             if text:
-                level = "##" if elem.tag == "h2" else "###"
+                level = "##" if e.tag == "h2" else "###"
                 parts.append(f"{level} {text}")
             return
-        elif elem.tag == "table":
-            parts.append(html_table_to_markdown(elem))
+        elif e.tag == "table":
+            parts.append(html_table_to_markdown(e))
             return
-        
-        for child in elem.children:
-            process_element(child)
-    
-    process_element(statement)
-    
+
+        for child in e.children:
+            process(child)
+
+    process(elem)
     return "\n\n".join(parts)
+
+
+def convert_statement_to_markdown(page) -> str:
+    """Convert the main problem body to markdown (excluding headers, samples, input/output/notes)."""
+    statement = page.find(".problem-statement")
+    if not statement:
+        return ""
+    return element_to_markdown(statement,
+        skip_classes=["header", "tag-box", "sample-test", "input-specification", "output-specification", "note"])
+
+
+def extract_section(page, selector: str) -> str:
+    """Extract a section (input-specification, output-specification, note) as markdown."""
+    section = page.find(selector)
+    if not section:
+        return ""
+    return element_to_markdown(section, skip_classes=["section-title"])
 
 
 def html_table_to_markdown(table) -> str:
