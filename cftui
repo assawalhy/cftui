@@ -2,4 +2,4 @@
 set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$DIR/venv/bin/activate"
-exec python3 "$DIR/cf_tui.py"
+exec python3 "$DIR/cf_tui.py" "$@"

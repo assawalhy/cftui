@@ -20,8 +20,8 @@ Each commit should address exactly one logical change. No mixing of unrelated fe
 - `latex_to_plain(s)` converts a single LaTeX expression to human-readable ASCII (e.g., `\sum_{i=1}^{n}` → `sum[i=1 to n]`)
 - TUI stores both raw (with `$$$...$$$`) and converted text in cache
 - Statement text is rendered with `@click`-enabled math expressions in cyan
-- Clicking a math expression opens a `MathPopup` with a rendered image or ASCII art fallback
-- `math_render.py` handles: `render_latex_image()` via matplotlib mathtext, `img_to_ascii()` via Pillow + ANSI chars, `detect_terminal_caps()` via env vars
+- Clicking a math expression opens a `MathPopup` with colored ASCII art (rendered via matplotlib as PNG, then reduced to `#` chars with ANSI colors)
+- `math_render.py` handles: `render_latex_image()` via matplotlib mathtext, `img_to_ascii()` via Pillow + ANSI chars
 
 ## Code style
 

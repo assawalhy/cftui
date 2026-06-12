@@ -5,3 +5,4 @@ codeforces_problems.json
 .cache/
 .env
 *.log
+todos.md
